@@ -1,549 +1,413 @@
 
 import * as vscode from "vscode";
+import * as fs from "fs";
 import * as path from "path";
+import { buildBpV1, BpInputEntry } from "./bp-format";
 
-const MAGIC = Buffer.from("BACUSBP1", "ascii");
-
-type PackageEntry = {
-  path: string;
-  size: number;
+type PackageConfig = {
+    package_name: string;
+    version: string;
+    description: string;
+    target_os: string;
+    target_arch: string;
+    entrypoint: string;
 };
 
-function joinBytes(parts: Uint8Array[]): Buffer {
-  return Buffer.concat(parts.map(part => Buffer.from(part)));
+const LANGUAGES = [
+    { label: "Python", value: "python", file: "main.py", content: 'print("Hola desde Bacus!")\n' },
+    { label: "C", value: "c", file: "main.c", content: '#include <stdio.h>\n\nint main(void) {\n    printf("Hola desde Bacus!\\n");\n    return 0;\n}\n' },
+    { label: "C++", value: "cpp", file: "main.cpp", content: '#include <iostream>\n\nint main() {\n    std::cout << "Hola desde Bacus!" << std::endl;\n    return 0;\n}\n' },
+    { label: "JavaScript", value: "javascript", file: "main.js", content: 'console.log("Hola desde Bacus!");\n' },
+    { label: "TypeScript", value: "typescript", file: "main.ts", content: 'console.log("Hola desde Bacus!");\n' },
+    { label: "HTML", value: "html", file: "index.html", content: '<!doctype html>\n<html lang="es">\n<head>\n<meta charset="UTF-8">\n<title>Hola Bacus</title>\n</head>\n<body>\n<h1>Hola desde Bacus!</h1>\n</body>\n</html>\n' },
+    { label: "Shell", value: "shell", file: "main.sh", content: '#!/bin/sh\necho "Hola desde Bacus!"\n' },
+    { label: "Sin lenguaje", value: "none", file: "", content: "" }
+];
+
+function packageRoot(): string | undefined {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    return folder?.uri.fsPath;
 }
 
-function safeRelativePath(value: string): boolean {
-  if (!value || value.includes("\\") || value.includes("\0")) {
-    return false;
-  }
-
-  if (value.startsWith("/") || /^[a-zA-Z]:/.test(value)) {
-    return false;
-  }
-
-  return !value.split("/").some(
-    part => part === ".." || part === "." || part === ""
-  );
+function manifestValue(value: string): string {
+    return value.replace(/[%=\r\n]/g, character => {
+        return "%" + character.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0");
+    });
 }
 
-function manifestValue(text: string, key: string): string | undefined {
-  const line = text.split(/\r?\n/).find(
-    item => item.startsWith(key + "=")
-  );
+function readManifest(manifestPath: string): Map<string, string> {
+    const content = fs.readFileSync(manifestPath, "utf8");
 
-  return line?.slice(key.length + 1).trim();
-}
-
-async function readProjectFiles(
-  root: vscode.Uri,
-  relative = ""
-): Promise<{ path: string; data: Buffer }[]> {
-  const directory = relative
-    ? vscode.Uri.joinPath(root, ...relative.split("/"))
-    : root;
-
-  const result: { path: string; data: Buffer }[] = [];
-  const children = await vscode.workspace.fs.readDirectory(directory);
-
-  for (const [name, type] of children) {
-    if (
-      name === ".git" ||
-      name === "node_modules" ||
-      name === ".vscode" ||
-      name === "out"
-    ) {
-      continue;
+    if (!content.endsWith("\n")) {
+        throw new Error("manifest.bp debe terminar con LF.");
     }
 
-    const relativePath = relative
-      ? `${relative}/${name}`
-      : name;
+    const fields = new Map<string, string>();
 
-    if (!safeRelativePath(relativePath)) {
-      continue;
+    for (const line of content.slice(0, -1).split("\n")) {
+        const separator = line.indexOf("=");
+
+        if (separator <= 0) {
+            throw new Error(`Línea inválida: ${line}`);
+        }
+
+        const key = line.slice(0, separator);
+        const value = line.slice(separator + 1);
+
+        if (fields.has(key)) {
+            throw new Error(`Campo duplicado: ${key}`);
+        }
+
+        fields.set(key, value);
     }
 
-    const uri = vscode.Uri.joinPath(directory, name);
+    return fields;
+}
 
-    if (type === vscode.FileType.Directory) {
-      result.push(...await readProjectFiles(root, relativePath));
-    } else if (type === vscode.FileType.File) {
-      const data = await vscode.workspace.fs.readFile(uri);
+function collectFiles(directory: string): BpInputEntry[] {
+    const result: BpInputEntry[] = [];
 
-      result.push({
-        path: relativePath,
-        data: Buffer.from(data)
-      });
+    function walk(current: string): void {
+        const items = fs.readdirSync(current, { withFileTypes: true });
+
+        for (const item of items) {
+            if (item.isSymbolicLink()) {
+                throw new Error(`No se admiten enlaces simbólicos: ${item.name}`);
+            }
+
+            const absolute = path.join(current, item.name);
+            const relative = path.relative(directory, absolute).split(path.sep).join("/");
+
+            if (item.isDirectory()) {
+                result.push({
+                    path: relative,
+                    type: "directory"
+                });
+
+                walk(absolute);
+            } else if (item.isFile()) {
+                result.push({
+                    path: relative,
+                    type: "file",
+                    data: fs.readFileSync(absolute)
+                });
+            }
+        }
     }
-  }
 
-  return result;
+    walk(directory);
+    return result;
 }
 
-/*
- * BACUSBP1 binary format:
- *
- * 8 bytes: magic "BACUSBP1"
- * 4 bytes: JSON manifest length (unsigned big-endian)
- * N bytes: JSON manifest
- * Remaining: concatenated file contents in manifest order
- */
-function buildBinaryPackage(
-  files: { path: string; data: Buffer }[]
-): Buffer {
-  const entries: PackageEntry[] = files.map(file => ({
-    path: file.path,
-    size: file.data.length
-  }));
-
-  const manifest = Buffer.from(
-    JSON.stringify({
-      format: "BACUSBP1",
-      version: 1,
-      entries
-    }),
-    "utf8"
-  );
-
-  const header = Buffer.alloc(4);
-  header.writeUInt32BE(manifest.length, 0);
-
-  return joinBytes([
-    MAGIC,
-    header,
-    manifest,
-    ...files.map(file => file.data)
-  ]);
-}
-
-function parseBinaryPackage(data: Buffer): {
-  entries: PackageEntry[];
-  payloadOffset: number;
+function loadPackage(root: string): {
+    config: Map<string, string>;
+    entries: BpInputEntry[];
+    manifestText: string;
 } {
-  if (
-    data.length < 12 ||
-    !data.subarray(0, 8).equals(MAGIC)
-  ) {
-    throw new Error("No es un paquete BACUSBP1 reconocido.");
-  }
+    const manifestPath = path.join(root, "Contents", "manifest.bp");
 
-  const manifestLength = data.readUInt32BE(8);
-  const manifestStart = 12;
-  const payloadOffset = manifestStart + manifestLength;
-
-  if (
-    manifestLength === 0 ||
-    payloadOffset > data.length
-  ) {
-    throw new Error("El manifiesto binario está incompleto.");
-  }
-
-  let parsed: unknown;
-
-  try {
-    parsed = JSON.parse(
-      data.subarray(manifestStart, payloadOffset).toString("utf8")
-    );
-  } catch {
-    throw new Error("El manifiesto del paquete no es JSON válido.");
-  }
-
-  if (
-    !parsed ||
-    typeof parsed !== "object" ||
-    !("format" in parsed) ||
-    !("entries" in parsed) ||
-    (parsed as { format: unknown }).format !== "BACUSBP1" ||
-    !Array.isArray((parsed as { entries: unknown }).entries)
-  ) {
-    throw new Error("La estructura del paquete no es válida.");
-  }
-
-  const entries = (parsed as { entries: unknown[] }).entries;
-  let totalSize = 0;
-
-  for (const item of entries) {
-    if (
-      !item ||
-      typeof item !== "object" ||
-      !("path" in item) ||
-      !("size" in item)
-    ) {
-      throw new Error("Hay una entrada inválida en el paquete.");
+    if (!fs.existsSync(manifestPath)) {
+        throw new Error("No se encontró Contents/manifest.bp.");
     }
 
-    const entry = item as PackageEntry;
+    const manifestText = fs.readFileSync(manifestPath, "utf8");
+    const config = readManifest(manifestPath);
+    const entries = collectFiles(path.join(root, "Contents"));
 
-    if (
-      typeof entry.path !== "string" ||
-      !safeRelativePath(entry.path) ||
-      !Number.isSafeInteger(entry.size) ||
-      entry.size < 0
-    ) {
-      throw new Error("Hay una ruta o tamaño inválido en el paquete.");
+    const manifestEntry = entries.find(entry => entry.path === "manifest.bp");
+
+    if (!manifestEntry) {
+        throw new Error("No se encontró manifest.bp.");
     }
 
-    totalSize += entry.size;
+    const payloadEntries = entries.filter(entry => entry.path !== "manifest.bp");
 
-    if (!Number.isSafeInteger(totalSize)) {
-      throw new Error("El tamaño total del paquete no es válido.");
-    }
-  }
+    const finalManifest = new Map(config);
+    finalManifest.set("file_count", String(payloadEntries.length));
 
-  if (payloadOffset + totalSize !== data.length) {
-    throw new Error("El contenido del paquete está incompleto o tiene datos adicionales.");
-  }
+    const finalText = Array.from(finalManifest.entries())
+        .map(([key, value]) => `${key}=${value}`)
+        .join("\n") + "\n";
 
-  return {
-    entries: entries as PackageEntry[],
-    payloadOffset
-  };
-}
-
-async function chooseFolder(): Promise<vscode.Uri | undefined> {
-  const folders = await vscode.window.showOpenDialog({
-    canSelectFiles: false,
-    canSelectFolders: true,
-    canSelectMany: false,
-    openLabel: "Seleccionar carpeta"
-  });
-
-  return folders?.[0];
-}
-
-async function chooseBpFile(): Promise<vscode.Uri | undefined> {
-  const files = await vscode.window.showOpenDialog({
-    canSelectFiles: true,
-    canSelectFolders: false,
-    canSelectMany: false,
-    openLabel: "Seleccionar paquete .bp",
-    filters: {
-      "Bacus packages": ["bp"]
-    }
-  });
-
-  return files?.[0];
+    return {
+        config: finalManifest,
+        entries: payloadEntries,
+        manifestText: finalText
+    };
 }
 
 async function createPackageProject(): Promise<void> {
-  const name = await vscode.window.showInputBox({
-    title: "Bacus Studio — Paso 1 de 3",
-    prompt: "Nombre del proyecto / Project name",
-    placeHolder: "Perritos",
-    validateInput: value => {
-      if (!value.trim()) {
-        return "Escribí un nombre.";
-      }
-
-      return /^[a-zA-Z0-9._+-]+$/.test(value)
-        ? null
-        : "Usá letras, números, puntos, guiones o guiones bajos.";
-    }
-  });
-
-  if (!name) return;
-
-  const languages = [
-    { label: "Python", description: ".py", value: "python" },
-    { label: "C", description: ".c, .h", value: "c" },
-    { label: "C++", description: ".cpp, .hpp", value: "cpp" },
-    { label: "JavaScript", description: ".js", value: "javascript" },
-    { label: "TypeScript", description: ".ts", value: "typescript" },
-    { label: "HTML + CSS + JavaScript", description: "Web", value: "web" },
-    { label: "Shell", description: ".sh", value: "shell" },
-    { label: "Otro / Other", description: "Archivos personalizados", value: "other" }
-  ];
-
-  const language = await vscode.window.showQuickPick(languages, {
-    title: "Bacus Studio — Paso 2 de 3",
-    placeHolder: "Elegí el lenguaje / Choose a language"
-  });
-
-  if (!language) return;
-
-  const defaults: Record<string, string> = {
-    python: "src/main.py,README.md,assets/",
-    c: "src/main.c,README.md,assets/",
-    cpp: "src/main.cpp,README.md,assets/",
-    javascript: "src/main.js,README.md,assets/",
-    typescript: "src/main.ts,README.md,assets/",
-    web: "index.html,style.css,script.js,README.md,assets/",
-    shell: "src/main.sh,README.md,assets/",
-    other: "README.md,assets/"
-  };
-
-  const filesInput = await vscode.window.showInputBox({
-    title: "Bacus Studio — Paso 3 de 3",
-    prompt: "Archivos y carpetas separados por comas",
-    value: defaults[language.value],
-    placeHolder: "src/main.py,assets/,README.md"
-  });
-
-  if (filesInput === undefined) return;
-
-  const selected = filesInput
-    .split(",")
-    .map(item => item.trim())
-    .filter(Boolean);
-
-  if (!selected.length) {
-    vscode.window.showErrorMessage("Agregá al menos un archivo o carpeta.");
-    return;
-  }
-
-  const unique = new Set<string>();
-
-  for (const item of selected) {
-    const folder = item.endsWith("/");
-    const cleanPath = folder ? item.slice(0, -1) : item;
-
-    if (!safeRelativePath(cleanPath)) {
-      vscode.window.showErrorMessage(`Ruta no válida: ${item}`);
-      return;
-    }
-
-    if (unique.has(cleanPath)) {
-      vscode.window.showErrorMessage(`Ruta repetida: ${item}`);
-      return;
-    }
-
-    unique.add(cleanPath);
-  }
-
-  const parent = await chooseFolder();
-  if (!parent) return;
-
-  const root = vscode.Uri.joinPath(parent, name);
-
-  try {
-    await vscode.workspace.fs.createDirectory(root);
-
-    const manifest = [
-      `package_name=${name}`,
-      "version=1.0.0",
-      `description=${name} application`,
-      "target_os=unknown",
-      "target_arch=unknown",
-      "payload_format=BACUSBP1",
-      "entrypoint=",
-      `language=${language.value}`,
-      "package_kind=standard",
-      ""
-    ].join("\n");
-
-    await vscode.workspace.fs.writeFile(
-      vscode.Uri.joinPath(root, "PACKAGE.bpmanifest"),
-      Buffer.from(manifest, "utf8")
-    );
-
-    for (const item of selected) {
-      const isFolder = item.endsWith("/");
-      const relative = isFolder ? item.slice(0, -1) : item;
-      const parts = relative.split("/");
-      const fileName = parts.pop()!;
-
-      let current = root;
-
-      for (const part of parts) {
-        current = vscode.Uri.joinPath(current, part);
-        await vscode.workspace.fs.createDirectory(current);
-      }
-
-      if (isFolder) {
-        await vscode.workspace.fs.createDirectory(
-          vscode.Uri.joinPath(current, fileName)
-        );
-        continue;
-      }
-
-      let content = "";
-
-      if (relative === "README.md") {
-        content = `# ${name}\n\nCreated with Bacus Studio.\n`;
-      } else if (relative.endsWith(".py")) {
-        content = [
-          "def main():",
-          '    print("¡Hola desde Bacus!")',
-          "",
-          'if __name__ == "__main__":',
-          "    main()",
-          ""
-        ].join("\n");
-      } else if (relative.endsWith(".c")) {
-        content = [
-          "#include <stdio.h>",
-          "",
-          "int main(void) {",
-          '    puts("Hola desde Bacus");',
-          "    return 0;",
-          "}",
-          ""
-        ].join("\n");
-      } else if (relative.endsWith(".cpp")) {
-        content = [
-          "#include <iostream>",
-          "",
-          "int main() {",
-          '    std::cout << "Hola desde Bacus\\n";',
-          "    return 0;",
-          "}",
-          ""
-        ].join("\n");
-      } else if (relative.endsWith(".js") || relative.endsWith(".ts")) {
-        content = 'console.log("Hola desde Bacus");\n';
-      } else if (relative.endsWith(".html")) {
-        content = [
-          "<!doctype html>",
-          '<html lang="es">',
-          "<head>",
-          '  <meta charset="utf-8">',
-          '  <meta name="viewport" content="width=device-width, initial-scale=1">',
-          `  <title>${name}</title>`,
-          '  <link rel="stylesheet" href="style.css">',
-          "</head>",
-          "<body>",
-          `  <h1>${name}</h1>`,
-          '  <script src="script.js"></script>',
-          "</body>",
-          "</html>",
-          ""
-        ].join("\n");
-      } else if (relative.endsWith(".css")) {
-        content = "body {\n  font-family: sans-serif;\n}\n";
-      } else if (relative.endsWith(".sh")) {
-        content = '#!/bin/sh\nprintf "%s\\n" "Hola desde Bacus"\n';
-      }
-
-      await vscode.workspace.fs.writeFile(
-        vscode.Uri.joinPath(current, fileName),
-        Buffer.from(content, "utf8")
-      );
-    }
-
-    const projectFiles = await readProjectFiles(root);
-
-    const bp = buildBinaryPackage(projectFiles);
-
-    await vscode.workspace.fs.writeFile(
-      vscode.Uri.joinPath(parent, `${name}.bp`),
-      bp
-    );
-
-    const readmeUri = vscode.Uri.joinPath(root, "README.md");
-
-    if (selected.includes("README.md")) {
-      const doc = await vscode.workspace.openTextDocument(readmeUri);
-      await vscode.window.showTextDocument(doc);
-    }
-
-    await vscode.commands.executeCommand("workbench.view.explorer");
-
-    vscode.window.showInformationMessage(
-      `Bacus Studio: proyecto "${name}" y paquete "${name}.bp" creados.`
-    );
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-
-    vscode.window.showErrorMessage(
-      `No se pudo crear el proyecto o el paquete: ${message}`
-    );
-  }
-}
-
-async function validateProject(): Promise<void> {
-  const root = await chooseFolder();
-  if (!root) return;
-
-  try {
-    const uri = vscode.Uri.joinPath(root, "PACKAGE.bpmanifest");
-    const bytes = await vscode.workspace.fs.readFile(uri);
-    const text = Buffer.from(bytes).toString("utf8");
-
-    const required = [
-      "package_name",
-      "version",
-      "description",
-      "payload_format",
-      "language"
-    ];
-
-    const missing = required.filter(key => {
-      const value = manifestValue(text, key);
-      return value === undefined || value.length === 0;
+    const name = await vscode.window.showInputBox({
+        title: "Bacus Studio — Nuevo paquete",
+        prompt: "Nombre del paquete",
+        value: "HolaMundo",
+        validateInput: value =>
+            /^[A-Za-z0-9._+-]+$/.test(value)
+                ? undefined
+                : "Usá letras, números, punto, guion o guion bajo."
     });
 
-    if (missing.length) {
-      vscode.window.showErrorMessage(
-        `Manifiesto incompleto. Faltan: ${missing.join(", ")}`
-      );
-      return;
+    if (!name) return;
+
+    const version = await vscode.window.showInputBox({
+        title: "Información del paquete",
+        prompt: "Versión",
+        value: "1.0.0"
+    });
+
+    if (!version) return;
+
+    const description = await vscode.window.showInputBox({
+        title: "Información del paquete",
+        prompt: "Descripción",
+        value: "Mi primer paquete Bacus"
+    });
+
+    if (description === undefined) return;
+
+    const targetOS = await vscode.window.showQuickPick(
+        ["linux", "windows", "macos", "freebsd", "kolibrios", "any"],
+        { title: "Sistema operativo de destino" }
+    );
+
+    if (!targetOS) return;
+
+    const targetArch = await vscode.window.showQuickPick(
+        ["x86", "x86_64", "arm", "aarch64", "riscv64", "any"],
+        { title: "Arquitectura de destino" }
+    );
+
+    if (!targetArch) return;
+
+    const language = await vscode.window.showQuickPick(
+        LANGUAGES.map(item => ({
+            label: item.label,
+            description: item.value,
+            detail: item.file || "Paquete sin archivo inicial"
+        })),
+        { title: "Elegí el lenguaje inicial" }
+    );
+
+    if (!language) return;
+
+    const selected = LANGUAGES.find(item => item.value === language.description)!;
+
+    const workspace = packageRoot();
+
+    const parent = workspace
+        ? workspace
+        : await vscode.window.showOpenDialog({
+            canSelectFiles: false,
+            canSelectFolders: true,
+            canSelectMany: false,
+            openLabel: "Elegir ubicación"
+        }).then(result => result?.[0].fsPath);
+
+    if (!parent) return;
+
+    const root = path.join(parent, `${name}.bp`);
+    const contents = path.join(root, "Contents");
+
+    if (fs.existsSync(root)) {
+        vscode.window.showErrorMessage("Ya existe una carpeta con ese nombre.");
+        return;
     }
 
+    fs.mkdirSync(path.join(contents, "bin", `${targetOS}-${targetArch}`), { recursive: true });
+    fs.mkdirSync(path.join(contents, "resources"), { recursive: true });
+    fs.mkdirSync(path.join(contents, "libraries"), { recursive: true });
+    fs.mkdirSync(path.join(contents, "data"), { recursive: true });
+
+    if (selected.file) {
+        fs.writeFileSync(
+            path.join(contents, selected.file),
+            selected.content,
+            "utf8"
+        );
+    }
+
+    const entrypoint = selected.file;
+
+    const manifest = [
+        `package_name=${name}`,
+        `version=${manifestValue(version)}`,
+        `description=${manifestValue(description)}`,
+        `target_os=${targetOS}`,
+        `target_arch=${targetArch}`,
+        "payload_format=raw-v1",
+        `entrypoint=${manifestValue(entrypoint)}`,
+        "file_count=0"
+    ].join("\n") + "\n";
+
+    fs.writeFileSync(
+        path.join(contents, "manifest.bp"),
+        manifest,
+        "utf8"
+    );
+
+    const document = await vscode.workspace.openTextDocument(
+        vscode.Uri.file(path.join(contents, "manifest.bp"))
+    );
+
+    await vscode.window.showTextDocument(document);
+
     vscode.window.showInformationMessage(
-      "Manifiesto válido. Esto no garantiza que la aplicación pueda ejecutarse."
+        `Proyecto ${name}.bp creado correctamente.`
     );
-  } catch {
-    vscode.window.showErrorMessage(
-      "No se encontró PACKAGE.bpmanifest o no se pudo leer."
-    );
-  }
+}
+
+async function validatePackage(): Promise<void> {
+    const root = packageRoot();
+
+    if (!root) {
+        vscode.window.showErrorMessage("Abrí una carpeta de proyecto primero.");
+        return;
+    }
+
+    try {
+        const project = loadPackage(root);
+
+        buildBpV1(project.manifestText, project.entries);
+
+        vscode.window.showInformationMessage(
+            `Paquete válido: ${project.config.get("package_name")}`
+        );
+    } catch (error) {
+        vscode.window.showErrorMessage(
+            `Error de validación: ${String(error)}`
+        );
+    }
+}
+
+async function buildPackage(): Promise<void> {
+    const root = packageRoot();
+
+    if (!root) {
+        vscode.window.showErrorMessage("Abrí una carpeta de proyecto primero.");
+        return;
+    }
+
+    try {
+        const project = loadPackage(root);
+
+        const binary = buildBpV1(
+            project.manifestText,
+            project.entries
+        );
+
+        const output = await vscode.window.showSaveDialog({
+            defaultUri: vscode.Uri.file(
+                path.join(path.dirname(root), `${project.config.get("package_name")}.bp`)
+            ),
+            filters: {
+                "Paquetes Bacus": ["bp"]
+            },
+            saveLabel: "Construir paquete"
+        });
+
+        if (!output) return;
+
+        fs.writeFileSync(output.fsPath, binary);
+
+        vscode.window.showInformationMessage(
+            `Paquete construido: ${output.fsPath}`
+        );
+    } catch (error) {
+        vscode.window.showErrorMessage(
+            `No se pudo construir: ${String(error)}`
+        );
+    }
 }
 
 async function inspectPackage(): Promise<void> {
-  const uri = await chooseBpFile();
-  if (!uri) return;
-
-  try {
-    const bytes = Buffer.from(
-      await vscode.workspace.fs.readFile(uri)
-    );
-
-    const parsed = parseBinaryPackage(bytes);
-
-    const lines = [
-      `Archivo: ${path.basename(uri.fsPath)}`,
-      "Formato: BACUSBP1",
-      `Tamaño: ${bytes.length} bytes`,
-      `Cantidad de archivos: ${parsed.entries.length}`,
-      "",
-      "Contenido:"
-    ];
-
-    for (const entry of parsed.entries) {
-      lines.push(`- ${entry.path} (${entry.size} bytes)`);
-    }
-
-    const doc = await vscode.workspace.openTextDocument({
-      language: "plaintext",
-      content: lines.join("\n")
+    const selected = await vscode.window.showOpenDialog({
+        canSelectFiles: true,
+        canSelectFolders: false,
+        canSelectMany: false,
+        filters: {
+            "Paquetes Bacus": ["bp"]
+        },
+        openLabel: "Inspeccionar paquete"
     });
 
-    await vscode.window.showTextDocument(doc);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    if (!selected?.[0]) return;
 
-    vscode.window.showErrorMessage(
-      `No se pudo inspeccionar el paquete: ${message}`
-    );
-  }
+    try {
+        const data = fs.readFileSync(selected[0].fsPath);
+
+        if (data.length < 44 || data.subarray(0, 8).toString("ascii") !== "BACUSBP1") {
+            throw new Error("No es un paquete BP 1.0 válido.");
+        }
+
+        const headerSize = data.readUInt32LE(8);
+        const version = data.readUInt32LE(12);
+        const flags = data.readUInt32LE(16);
+        const manifestSize = data.readBigUInt64LE(20);
+        const tableSize = data.readBigUInt64LE(28);
+        const payloadSize = data.readBigUInt64LE(36);
+
+        if (headerSize !== 44 || version !== 0x00010000 || flags !== 0) {
+            throw new Error("Cabecera BP no compatible.");
+        }
+
+        const total = 44n + manifestSize + tableSize + payloadSize;
+
+        if (total !== BigInt(data.length)) {
+            throw new Error("Los tamaños de la cabecera no coinciden con el archivo.");
+        }
+
+        if (manifestSize > BigInt(Number.MAX_SAFE_INTEGER)) {
+            throw new Error("Manifiesto demasiado grande para inspeccionar.");
+        }
+
+        const manifest = data
+            .subarray(44, 44 + Number(manifestSize))
+            .toString("utf8");
+
+        const panel = vscode.window.createOutputChannel("Bacus Studio");
+
+        panel.clear();
+        panel.appendLine("BACUS PACKAGE INSPECTOR");
+        panel.appendLine("----------------------");
+        panel.appendLine(`Archivo: ${selected[0].fsPath}`);
+        panel.appendLine(`Tamaño: ${data.length} bytes`);
+        panel.appendLine(`Versión: 0x${version.toString(16)}`);
+        panel.appendLine(`Manifiesto: ${manifestSize} bytes`);
+        panel.appendLine(`Tabla: ${tableSize} bytes`);
+        panel.appendLine(`Payload: ${payloadSize} bytes`);
+        panel.appendLine("");
+        panel.appendLine("MANIFEST");
+        panel.appendLine(manifest);
+        panel.show();
+
+    } catch (error) {
+        vscode.window.showErrorMessage(
+            `No se pudo inspeccionar: ${String(error)}`
+        );
+    }
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-  context.subscriptions.push(
-    vscode.commands.registerCommand(
-      "bacus.createPackage",
-      createPackageProject
-    ),
-    vscode.commands.registerCommand(
-      "bacus.validatePackage",
-      validateProject
-    ),
-    vscode.commands.registerCommand(
-      "bacus.inspectPackage",
-      inspectPackage
-    )
-  );
+    context.subscriptions.push(
+        vscode.commands.registerCommand(
+            "bacus.createPackage",
+            createPackageProject
+        ),
+        vscode.commands.registerCommand(
+            "bacus.validatePackage",
+            validatePackage
+        ),
+        vscode.commands.registerCommand(
+            "bacus.inspectPackage",
+            inspectPackage
+        ),
+        vscode.commands.registerCommand(
+            "bacus.buildPackage",
+            buildPackage
+        )
+    );
 }
 
-export function deactivate(): void {}
+export function deactivate(): void {
+    // No hay recursos persistentes que liberar.
+}

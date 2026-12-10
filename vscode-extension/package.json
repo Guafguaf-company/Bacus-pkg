@@ -1,44 +1,65 @@
 
 {
   "name": "bacus-studio",
-  "displayName": "%extension.displayName%",
-  "description": "%extension.description%",
+  "displayName": "Bacus Studio",
+  "description": "Herramienta de desarrollo y creación de paquetes binarios BP para Bacus.",
   "version": "0.1.0",
-  "publisher": "ciberspar",
-  "license": "MIT",
+  "publisher": "guafguaf-company",
+  "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Guafguaf-company/Bacus-pkg"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
-  "categories": ["Other"],
+  "categories": [
+    "Other",
+    "Programming Languages"
+  ],
   "main": "./out/extension.js",
   "activationEvents": [
     "onCommand:bacus.createPackage",
     "onCommand:bacus.validatePackage",
-    "onCommand:bacus.inspectPackage"
+    "onCommand:bacus.inspectPackage",
+    "onCommand:bacus.buildPackage"
   ],
   "contributes": {
     "commands": [
       {
         "command": "bacus.createPackage",
-        "title": "Bacus: Crear paquete"
+        "title": "Bacus-Pkg: New Package"
       },
       {
         "command": "bacus.validatePackage",
-        "title": "Bacus: Validar paquete"
+        "title": "Bacus-Pkg: Validate Package"
       },
       {
         "command": "bacus.inspectPackage",
-        "title": "Bacus: Inspeccionar paquete"
+        "title": "Bacus-Pkg: Inspect Package"
+      },
+      {
+        "command": "bacus.buildPackage",
+        "title": "Bacus-Pkg: Build Package"
       }
-    ]
+    ],
+    "menus": {
+      "commandPalette": [
+        { "command": "bacus.createPackage" },
+        { "command": "bacus.validatePackage" },
+        { "command": "bacus.inspectPackage" },
+        { "command": "bacus.buildPackage" }
+      ]
+    }
   },
   "scripts": {
     "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
     "vscode:prepublish": "npm run compile"
   },
   "devDependencies": {
-    "@types/node": "^20.0.0",
+    "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
-    "typescript": "^5.0.0"
+    "typescript": "^5.3.3"
   }
 }

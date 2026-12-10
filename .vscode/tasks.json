@@ -1,0 +1,20 @@
+
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Bacus Studio: Compile",
+            "type": "shell",
+            "command": "npm",
+            "args": [
+                "run",
+                "compile"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}/vscode-extension"
+            },
+            "group": "build",
+            "problemMatcher": "$tsc"
+        }
+    ]
+}

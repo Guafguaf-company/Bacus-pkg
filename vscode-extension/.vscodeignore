@@ -1,0 +1,5 @@
+HolaMundo.bp
+test-bp.js
+*.vsix
+src/**
+tsconfig.json
