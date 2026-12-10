@@ -1,0 +1,38 @@
+
+name: Bacus Studio Publisher
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publicar Bacus Studio
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    defaults:
+      run:
+        working-directory: vscode-extension
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: vscode-extension/package-lock.json
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Publicar en VS Code Marketplace
+        run: npx @vscode/vsce publish --oidc
